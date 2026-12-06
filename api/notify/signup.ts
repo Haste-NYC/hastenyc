@@ -1,56 +1,25 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { createClient } from '@supabase/supabase-js';
+import { randomBytes } from 'crypto';
 import { Resend } from 'resend';
-import { notifySignup } from '../lib/slack.js';
+import {
+  SITE_URL,
+  canonicalEmail,
+  emailShell,
+  getSupabase,
+  paragraph,
+} from '../lib/mailing-list.js';
 
-function buildWelcomeEmailHtml(): string {
-  return `
-<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-</head>
-<body style="margin:0;padding:0;background-color:#0a0a0a;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
-  <table width="100%" cellpadding="0" cellspacing="0" style="background-color:#0a0a0a;padding:40px 20px;">
-    <tr>
-      <td align="center">
-        <table width="100%" cellpadding="0" cellspacing="0" style="max-width:480px;">
-          <!-- Header -->
-          <tr>
-            <td style="padding-bottom:32px;text-align:center;">
-              <p style="margin:0;font-size:11px;letter-spacing:3px;text-transform:uppercase;color:#888;">Haste NYC</p>
-            </td>
-          </tr>
-          <!-- Body -->
-          <tr>
-            <td style="background-color:#141414;border:1px solid #222;border-radius:16px;padding:40px 32px;text-align:center;">
-              <h1 style="margin:0 0 8px;font-size:22px;font-weight:700;color:#f5f5f5;">Welcome to Conform Studio</h1>
-              <p style="margin:0 0 28px;font-size:14px;color:#888;line-height:1.6;">
-                Thank you for trying Conform Studio. We built it to make conforming and syncing your edit timelines fast and painless.
-              </p>
-              <p style="margin:0 0 28px;font-size:14px;color:#888;line-height:1.6;">
-                Download the app, drop in your project, and let Conform Studio handle the rest. If you have any questions or feedback, reply to this email -- we read everything.
-              </p>
-              <a href="https://www.haste.nyc/download" style="display:inline-block;background-color:#fff;color:#000;font-size:13px;font-weight:600;text-decoration:none;padding:10px 24px;border-radius:8px;">
-                Download Conform Studio
-              </a>
-            </td>
-          </tr>
-          <!-- Footer -->
-          <tr>
-            <td style="padding-top:24px;text-align:center;">
-              <p style="margin:0;font-size:11px;color:#555;">
-                Conform Studio by <a href="https://www.haste.nyc" style="color:#888;text-decoration:none;">Haste NYC</a>
-              </p>
-            </td>
-          </tr>
-        </table>
-      </td>
-    </tr>
-  </table>
-</body>
-</html>`;
+// One confirmation email per inbox (canonical address) per window.
+// Stops the form from being used to flood someone's inbox.
+const RESEND_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+function buildConfirmEmailHtml(confirmUrl: string): string {
+  return emailShell(
+    'Confirm your email',
+    paragraph('Someone (hopefully you) entered this address to download Conform Studio from haste.nyc.') +
+      paragraph('Click below to confirm and get product updates. If this wasn\'t you, ignore this email and you won\'t hear from us again.'),
+    { href: confirmUrl, label: 'Confirm email' },
+  );
 }
 
 function setCorsHeaders(res: VercelResponse) {
@@ -70,60 +39,95 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
-  const { email, source } = req.body || {};
+  const { email, source, website } = req.body || {};
+
+  // Honeypot: the "website" field is hidden from people. Bots fill it in.
+  // Pretend success so they don't learn anything.
+  if (website) {
+    return res.status(200).json({ success: true });
+  }
 
   if (!email || typeof email !== 'string') {
     return res.status(400).json({ error: 'email is required' });
   }
 
-  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-  if (!emailRegex.test(email.trim())) {
+  // Length cap first (RFC max is 254), then a pattern with no ambiguous
+  // backtracking: dots split the domain into labels that can't contain dots.
+  const emailRegex = /^[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+$/;
+  if (email.length > 254 || !emailRegex.test(email.trim())) {
     return res.status(400).json({ error: 'Invalid email format' });
   }
 
   const normalizedEmail = email.trim().toLowerCase();
-  const signupSource = source || 'unknown';
+  const emailCanonical = canonicalEmail(normalizedEmail);
+  const signupSource = typeof source === 'string' && source ? source.slice(0, 64) : 'unknown';
 
-  const supabaseUrl = process.env.VITE_SUPABASE_URL || '';
-  const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_PUBLISHABLE_KEY || '';
-  const supabase = createClient(supabaseUrl, supabaseKey);
+  const supabase = getSupabase();
+  if (!supabase) {
+    console.error('[notify/signup] Supabase not configured');
+    return res.status(200).json({ success: true });
+  }
 
-  // Insert into mailing list (upsert to handle duplicates gracefully)
   try {
-    const { error } = await supabase
+    const { data: existing } = await supabase
       .from('mailing_list')
-      .upsert({ email: normalizedEmail, source: signupSource }, { onConflict: 'email' });
+      .select('id, confirmed_at')
+      .eq('email', normalizedEmail)
+      .maybeSingle();
 
-    if (error) {
-      console.error('[notify/signup] Supabase insert error:', error);
+    // Already confirmed: nothing to send.
+    if (existing?.confirmed_at) {
+      return res.status(200).json({ success: true });
     }
-  } catch (err: any) {
-    console.error('[notify/signup] Supabase error:', err.message);
-  }
 
-  // Send Slack notification (non-blocking for the response)
-  try {
-    await notifySignup(normalizedEmail, signupSource);
-  } catch (err: any) {
-    console.error('[notify/signup] Slack error:', err.message);
-  }
+    // Was a confirmation already sent to this inbox (any dot/plus variant) recently?
+    const since = new Date(Date.now() - RESEND_WINDOW_MS).toISOString();
+    const { count: recentSends } = await supabase
+      .from('mailing_list')
+      .select('id', { count: 'exact', head: true })
+      .eq('email_canonical', emailCanonical)
+      .gte('confirm_sent_at', since);
 
-  // Send welcome email via Resend
-  const resendKey = process.env.RESEND_API_KEY;
-  if (resendKey) {
-    try {
+    const shouldSend = !recentSends;
+    const token = randomBytes(24).toString('hex');
+
+    const row: Record<string, unknown> = {
+      email: normalizedEmail,
+      email_canonical: emailCanonical,
+    };
+    if (!existing) row.source = signupSource;
+    if (shouldSend) {
+      row.confirm_token = token;
+      row.confirm_sent_at = new Date().toISOString();
+    }
+
+    const { error } = await supabase.from('mailing_list').upsert(row, { onConflict: 'email' });
+    if (error) {
+      console.error('[notify/signup] Supabase upsert error:', error);
+      return res.status(200).json({ success: true });
+    }
+
+    if (!shouldSend) {
+      return res.status(200).json({ success: true });
+    }
+
+    const resendKey = process.env.RESEND_API_KEY;
+    if (resendKey) {
       const resend = new Resend(resendKey);
+      const confirmUrl = `${SITE_URL}/api/notify/confirm?token=${token}`;
       await resend.emails.send({
         from: process.env.RESEND_FROM_EMAIL || 'Conform Studio <noreply@conform.studio>',
         replyTo: 'jordan@haste.nyc',
         to: normalizedEmail,
-        subject: 'Welcome to Conform Studio',
-        html: buildWelcomeEmailHtml(),
+        subject: 'Confirm your email for Conform Studio',
+        html: buildConfirmEmailHtml(confirmUrl),
       });
-    } catch (err: any) {
-      console.error('[notify/signup] Resend error:', err.message);
     }
+  } catch (err: any) {
+    console.error('[notify/signup] Error:', err.message);
   }
 
+  // Slack is notified from /api/notify/confirm once the address is confirmed,
+  // so the channel only shows real people.
   res.status(200).json({ success: true });
 }

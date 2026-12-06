@@ -99,6 +99,8 @@ const Download = () => {
   const [emailCaptured, setEmailCaptured] = useState(!!sessionId || !!storedEmail || ref === 'promo');
   const [email, setEmail] = useState(storedEmail || "");
   const [isSubmittingEmail, setIsSubmittingEmail] = useState(false);
+  // Honeypot: hidden from people, bots fill it in
+  const [website, setWebsite] = useState("");
 
   const handleEmailSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -115,7 +117,7 @@ const Download = () => {
       const res = await fetch('/api/notify/signup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: email.trim().toLowerCase(), source: 'conform-studio-download' }),
+        body: JSON.stringify({ email: email.trim().toLowerCase(), source: 'conform-studio-download', website }),
       });
 
       if (!res.ok) {
@@ -124,6 +126,9 @@ const Download = () => {
 
       localStorage.setItem(STORAGE_KEY, email.trim().toLowerCase());
       setEmailCaptured(true);
+      toast.success("Check your inbox", {
+        description: "Confirm your email to get Conform Studio updates.",
+      });
     } catch (err) {
       console.error("[Download] Email error:", err);
       setEmailCaptured(true);
@@ -224,6 +229,19 @@ const Download = () => {
                 </div>
 
                 <form onSubmit={handleEmailSubmit} className="space-y-4">
+                  <div aria-hidden="true" style={{ position: "absolute", left: "-10000px", width: 1, height: 1, overflow: "hidden" }}>
+                    <label>
+                      Website
+                      <input
+                        type="text"
+                        name="website"
+                        tabIndex={-1}
+                        autoComplete="off"
+                        value={website}
+                        onChange={(e) => setWebsite(e.target.value)}
+                      />
+                    </label>
+                  </div>
                   <div className="flex gap-3">
                     <input
                       type="email"
