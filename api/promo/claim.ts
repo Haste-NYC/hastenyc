@@ -1,7 +1,12 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { Resend } from 'resend';
-import { createClient } from '@supabase/supabase-js';
 import { notifySignup } from '../lib/slack.js';
+import { canonicalEmail, getSupabase } from '../lib/mailing-list.js';
+
+// One automated email per inbox (Gmail dot/plus variants collapsed) per window.
+// Shares confirm_sent_at with /api/notify/signup so the two forms can't be
+// combined to send more than one email a day to the same person.
+const RESEND_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 const PROMO_CODE = 'NAB90';
 
@@ -76,33 +81,63 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
-  const { email } = req.body || {};
+  const { email, website } = req.body || {};
+
+  // Honeypot: hidden from people, bots fill it in. Pretend success.
+  if (website) {
+    return res.status(200).json({ success: true });
+  }
 
   if (!email || typeof email !== 'string') {
     return res.status(400).json({ error: 'Email is required' });
   }
 
-  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-  if (!emailRegex.test(email.trim())) {
+  const emailRegex = /^[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+$/;
+  if (email.length > 254 || !emailRegex.test(email.trim())) {
     return res.status(400).json({ error: 'Invalid email format' });
   }
 
   const normalizedEmail = email.trim().toLowerCase();
+  const emailCanonical = canonicalEmail(normalizedEmail);
 
-  // Store in Supabase mailing list
-  const supabaseUrl = process.env.VITE_SUPABASE_URL || '';
-  const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_PUBLISHABLE_KEY || '';
+  const supabase = getSupabase();
+  let shouldSend = true;
 
-  if (supabaseUrl && supabaseKey) {
+  if (supabase) {
     try {
-      const supabase = createClient(supabaseUrl, supabaseKey);
-      await supabase.from('mailing_list').insert({
+      const since = new Date(Date.now() - RESEND_WINDOW_MS).toISOString();
+      const { count: recentSends } = await supabase
+        .from('mailing_list')
+        .select('id', { count: 'exact', head: true })
+        .eq('email_canonical', emailCanonical)
+        .gte('confirm_sent_at', since);
+      shouldSend = !recentSends;
+
+      const { data: existing } = await supabase
+        .from('mailing_list')
+        .select('id')
+        .eq('email', normalizedEmail)
+        .maybeSingle();
+
+      // Claiming a coupon is not consent to marketing email, so the row stays
+      // unconfirmed unless the person also confirms through the download flow.
+      const row: Record<string, unknown> = {
         email: normalizedEmail,
-        source: 'business-card-promo',
-      });
+        email_canonical: emailCanonical,
+      };
+      if (!existing) row.source = 'business-card-promo';
+      if (shouldSend) row.confirm_sent_at = new Date().toISOString();
+
+      const { error } = await supabase.from('mailing_list').upsert(row, { onConflict: 'email' });
+      if (error) console.error('[promo/claim] Supabase upsert error:', error);
     } catch (err: any) {
       console.error('[promo/claim] Supabase error:', err.message);
     }
+  }
+
+  if (!shouldSend) {
+    // Same response either way, so the form can't be used to probe addresses.
+    return res.status(200).json({ success: true });
   }
 
   // Send coupon email via Resend
