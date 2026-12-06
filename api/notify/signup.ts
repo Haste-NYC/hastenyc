@@ -51,8 +51,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return res.status(400).json({ error: 'email is required' });
   }
 
-  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-  if (!emailRegex.test(email.trim())) {
+  // Length cap first (RFC max is 254), then a pattern with no ambiguous
+  // backtracking: dots split the domain into labels that can't contain dots.
+  const emailRegex = /^[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+$/;
+  if (email.length > 254 || !emailRegex.test(email.trim())) {
     return res.status(400).json({ error: 'Invalid email format' });
   }
 
