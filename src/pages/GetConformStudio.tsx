@@ -11,6 +11,8 @@ const GetConformStudio = () => {
   const [email, setEmail] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitted, setSubmitted] = useState(false);
+  // Honeypot: hidden from people, bots fill it in
+  const [website, setWebsite] = useState("");
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -27,7 +29,7 @@ const GetConformStudio = () => {
       const res = await fetch("/api/promo/claim", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: email.trim().toLowerCase() }),
+        body: JSON.stringify({ email: email.trim().toLowerCase(), website }),
       });
 
       if (!res.ok) {
@@ -97,6 +99,19 @@ const GetConformStudio = () => {
                   </div>
 
                   <form onSubmit={handleSubmit} className="space-y-4">
+                    <div aria-hidden="true" style={{ position: "absolute", left: "-10000px", width: 1, height: 1, overflow: "hidden" }}>
+                      <label>
+                        Website
+                        <input
+                          type="text"
+                          name="website"
+                          tabIndex={-1}
+                          autoComplete="off"
+                          value={website}
+                          onChange={(e) => setWebsite(e.target.value)}
+                        />
+                      </label>
+                    </div>
                     <div className="flex gap-3">
                       <input
                         type="email"
