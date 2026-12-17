@@ -2,6 +2,7 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import Stripe from 'stripe';
 import { createClient } from '@supabase/supabase-js';
 import { notifySubscription } from '../lib/slack.js';
+import { isRushEvent, isRushMetadata } from '../lib/stripe-app.js';
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY || '', {
   apiVersion: '2025-12-15.clover',
@@ -151,6 +152,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return res.status(400).json({ error: `Webhook Error: ${err.message}` });
   }
 
+  // rush (rushs3.io) shares this Stripe account, so its events arrive here too.
+  // Acknowledge them so Stripe does not retry, but never act on them: no
+  // Conform subscription row, pending link or Slack notification.
+  if (isRushEvent(event)) {
+    console.log(`[Stripe webhook] Ignoring rush event ${event.id} (${event.type})`);
+    return res.status(200).json({ received: true, ignored: 'rush' });
+  }
+
   // Idempotency + audit log (best-effort; must never block event processing).
   // event_id is the PRIMARY KEY of stripe_webhook_events, so a retried delivery
   // conflicts (Postgres 23505) and we short-circuit to avoid reprocessing.
@@ -181,6 +190,24 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         customerId: session.customer,
       });
 
+      // Fetch the subscription BEFORE notifying: a rush Checkout Session created
+      // before rush stamped session metadata has empty metadata, so only the
+      // subscription (which always carries rush's org_id) identifies it. Skip
+      // the Slack post and the DB write for those.
+      let subscription: Stripe.Subscription | null = null;
+      let retrieveError: string | null = null;
+      if (session.subscription && session.customer) {
+        try {
+          subscription = await stripe.subscriptions.retrieve(session.subscription as string);
+        } catch (e: unknown) {
+          retrieveError = e instanceof Error ? e.message : String(e);
+        }
+      }
+      if (subscription && isRushMetadata(subscription.metadata)) {
+        console.log(`[Stripe webhook] Ignoring rush subscription ${subscription.id} from checkout ${session.id}`);
+        break;
+      }
+
       // Determine plan description from the session amount
       const amount = session.amount_total;
       const planDesc = amount
@@ -193,10 +220,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         console.error('[Stripe] Failed to send checkout notification:', e.message);
       }
 
+      if (retrieveError) {
+        console.error('[Stripe webhook] Failed to activate subscription:', retrieveError);
+      }
+
       // Activate subscription in database, or stash for post-signup linking
-      if (session.subscription && session.customer) {
+      if (subscription) {
         try {
-          const subscription = await stripe.subscriptions.retrieve(session.subscription as string);
           const userId = await resolveUserId(session.customer as string);
           if (userId) {
             await upsertSubscription(subscription, userId);
