@@ -1,6 +1,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import Stripe from 'stripe';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import { isRushCustomer, isRushSubscription } from './lib/stripe-app.js';
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY || '', {
   apiVersion: '2025-12-15.clover',
@@ -48,17 +49,26 @@ async function selectCanonicalCustomer(
   return canonical;
 }
 
-// Has any prior subscription ever existed for any of these customers?
+// Has any prior Conform subscription ever existed for any of these customers?
 // Used to suppress a fresh trial when the same email has trialed before.
+// rush (rushs3.io) shares this Stripe account, so its subscriptions are skipped:
+// a rush customer is still a first-time Conform customer and gets the trial.
 async function hasPriorSubscription(customers: Stripe.Customer[]): Promise<boolean> {
   for (const customer of customers) {
     try {
-      const subs = await stripe.subscriptions.list({
-        customer: customer.id,
-        status: 'all',
-        limit: 1,
-      });
-      if (subs.data.length > 0) return true;
+      let starting_after: string | undefined;
+      for (;;) {
+        const subs = await stripe.subscriptions.list({
+          customer: customer.id,
+          status: 'all',
+          limit: 100,
+          ...(starting_after ? { starting_after } : {}),
+        });
+        if (subs.data.some((s) => !isRushSubscription(s))) return true;
+        if (!subs.has_more) break;
+        starting_after = subs.data[subs.data.length - 1]?.id;
+        if (!starting_after) break;
+      }
     } catch (err: any) {
       console.error(`[checkout] Failed listing subs for ${customer.id}:`, err.message);
     }
@@ -100,8 +110,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           resolvedEmail = resolvedEmail || profile.email;
           if (profile.stripe_customer_id) {
             try {
-              await stripe.customers.retrieve(profile.stripe_customer_id);
-              cachedCustomerId = profile.stripe_customer_id;
+              const cached = await stripe.customers.retrieve(profile.stripe_customer_id);
+              // A rush customer is never Conform's: fall through to the
+              // email lookup, which skips rush customers too.
+              if (!isRushCustomer(cached as { metadata?: Stripe.Metadata })) {
+                cachedCustomerId = profile.stripe_customer_id;
+              }
             } catch {
               // Stale customer id — fall through to email lookup.
             }
@@ -121,10 +135,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     if (resolvedEmail) {
       const matches = await stripe.customers.list({ email: resolvedEmail, limit: 5 });
+      // Every match still counts for trial eligibility (hasPriorSubscription
+      // skips rush's subscriptions itself), but rush (rushs3.io) shares this
+      // Stripe account, so its customers are never adopted as Conform's
+      // canonical customer, tagged deduped_into, or stamped supabase_user_id.
       allMatchedCustomers = matches.data;
+      const conformCandidates = matches.data.filter((c) => !isRushCustomer(c));
 
-      if (matches.data.length > 0) {
-        const canonical = await selectCanonicalCustomer(matches.data, supabaseUserId);
+      if (conformCandidates.length > 0) {
+        const canonical = await selectCanonicalCustomer(conformCandidates, supabaseUserId);
         customerId = customerId || canonical.id;
 
         if (supabaseUserId && canonical.metadata?.supabase_user_id !== supabaseUserId) {
@@ -145,7 +164,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         metadata: supabaseUserId ? { supabase_user_id: supabaseUserId } : {},
       });
       customerId = customer.id;
-      allMatchedCustomers = [customer];
+      // Keep any rush-tagged matches in the trial check: a shared customer can
+      // still carry a genuine Conform subscription (counted; rush's are not).
+      allMatchedCustomers = [...allMatchedCustomers, customer];
     }
 
     if (supabaseUserId && supabase) {

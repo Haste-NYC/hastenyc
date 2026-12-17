@@ -25,6 +25,42 @@ export function isRushMetadata(metadata: Metadata): boolean {
   return metadata.app === 'rush' || Boolean(metadata.org_id);
 }
 
+// rush's live products (Value storage, Performance storage). A subscription on
+// either is rush's even if its own metadata were ever missing.
+export const RUSH_PRODUCT_IDS: ReadonlySet<string> = new Set([
+  'prod_UhMr6Kg4kSLbNm',
+  'prod_UgM6D8m02E0yuL',
+]);
+
+type PriceRef = { product?: string | { id: string } | null } | null | undefined;
+
+function productId(price: PriceRef): string | null {
+  const product = price?.product;
+  if (!product) return null;
+  return typeof product === 'string' ? product : product.id;
+}
+
+// True when a subscription is rush's: rush metadata on the subscription, or
+// any item priced on a rush product. Used wherever Conform scans a customer's
+// subscriptions (trial eligibility, duplicate detection) so rush's never count.
+export function isRushSubscription(subscription: {
+  metadata?: Metadata;
+  items?: { data?: Array<{ price?: PriceRef }> } | null;
+}): boolean {
+  if (isRushMetadata(subscription.metadata)) return true;
+  const items = subscription.items?.data ?? [];
+  return items.some((item) => {
+    const id = productId(item.price);
+    return id !== null && RUSH_PRODUCT_IDS.has(id);
+  });
+}
+
+// True when a Stripe customer was created by rush. Conform must not adopt one
+// as its canonical customer or stamp Conform metadata on it.
+export function isRushCustomer(customer: { metadata?: Metadata }): boolean {
+  return isRushMetadata(customer.metadata);
+}
+
 // True when the event belongs to rush (judged by the event object's own
 // metadata, or for invoices the subscription metadata Stripe snapshots onto
 // the invoice). Such events must be acknowledged with 200 and otherwise ignored.
