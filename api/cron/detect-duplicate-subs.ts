@@ -1,6 +1,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import Stripe from 'stripe';
 import { notifyDuplicateSubs } from '../lib/slack.js';
+import { isRushSubscription } from '../lib/stripe-app.js';
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY || '', {
   apiVersion: '2025-12-15.clover',
@@ -22,6 +23,8 @@ type DupGroup = {
 
 // Walk every Stripe customer and group by lowercased email. Customers already
 // tagged with metadata.deduped_into are skipped — they're known cleanups.
+// rush (rushs3.io) shares this Stripe account, so only Conform subscriptions
+// count: a rush subscription is never a duplicate of a Conform one.
 async function findDuplicateActiveGroups(): Promise<DupGroup[]> {
   const byEmail = new Map<string, Stripe.Customer[]>();
 
@@ -57,6 +60,7 @@ async function findDuplicateActiveGroups(): Promise<DupGroup[]> {
           limit: 10,
         });
         for (const s of subs.data) {
+          if (isRushSubscription(s)) continue;
           if (s.status !== 'active' && s.status !== 'trialing') continue;
           const item = s.items.data[0];
           active.push({
